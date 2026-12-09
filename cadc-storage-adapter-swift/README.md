@@ -13,7 +13,7 @@ The following StorageAdapter implementations are provided:
 
 This class name will be used to configure critwall, minoc, and tantar at a CEPH storage site. There
 are currently no configuration options that would differ when using this adapter with different tools
-at a storage site, so the configuration file (see below) should be identifical.
+at a storage site, so the configuration file (see below) should be identical.
 
 ### cadc-storage-adapter-swift.properties
 
@@ -25,9 +25,16 @@ org.opencadc.inventory.storage.swift.SwiftStorageAdapter.bucketName={Swift conta
 org.opencadc.inventory.storage.swift.SwiftStorageAdapter.multiBucket={false|true}
 
 # configure connection to back end storage
-org.opencadc.inventory.storage.swift.SwiftStorageAdapter.authEndpoint={Swift auth v1.0 endpoint}
+org.opencadc.inventory.storage.swift.SwiftStorageAdapter.authMethod={BASIC|APP_CREDENTIAL}
+org.opencadc.inventory.storage.swift.SwiftStorageAdapter.authEndpoint={auth endpoint}
+
+# swift authentication credentials (if using swift auth)
 org.opencadc.inventory.storage.swift.SwiftStorageAdapter.username={Swift API username to authenticate}
 org.opencadc.inventory.storage.swift.SwiftStorageAdapter.key={Swift API key to authenticate}
+
+# keystone application credentials (if using keystone authentication)
+org.opencadc.inventory.storage.swift.SwiftStorageAdapter.applicationCredentialID={Keystone application credential ID}
+org.opencadc.inventory.storage.swift.SwiftStorageAdapter.applicationCredentialSecret={Keystone application credential secret}
 
 REMOVED: org.opencadc.inventory.storage.swift.SwiftStorageAdapter.preserveNamespace = {namespace}
 ```
@@ -50,3 +57,13 @@ must be configured directly in `minoc` and `tantar`.
 ## limitations
 It is generally a bad idea to create other buckets in the same account and a really bad idea to make other
 buckets that start with `bucketName` - that is highly likely to break things horribly and cause a dumpster fire.
+
+## authMethod: BASIC or APP_CREDENTIAL
+The `authMethod` sets how the adapter authenticates with the Swift API. If it's not set, the adapter uses `BASIC`.
+
+With authMethod=BASIC, the adapter uses Swift v1 authentication. It sends `username` and `key` to the `authEndpoint`.
+
+With authMethod=APP_CREDENTIAL, the adapter uses a Keystone application credential. It sends `applicationCredentialID` and
+`applicationCredentialSecret` to the `authEndpoint`, which must be the Keystone identity endpoint.
+
+You only need the credentials for the method you choose. The others are ignored.

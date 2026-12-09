@@ -3,7 +3,7 @@
 *******************  CANADIAN ASTRONOMY DATA CENTRE  *******************
 **************  CENTRE CANADIEN DE DONNÉES ASTRONOMIQUES  **************
 *
-*  (c) 2020.                            (c) 2020.
+*  (c) 2026.                            (c) 2026.
 *  Government of Canada                 Gouvernement du Canada
 *  National Research Council            Conseil national de recherches
 *  Ottawa, Canada, K1A 0R6              Ottawa, Canada, K1A 0R6
@@ -67,38 +67,110 @@
 
 package org.opencadc.inventory.storage.swift;
 
+import ca.nrc.cadc.net.FileContent;
 import ca.nrc.cadc.net.HttpGet;
+import ca.nrc.cadc.net.HttpPost;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URI;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import org.apache.log4j.Logger;
 import org.javaswift.joss.client.factory.AuthenticationMethod;
 import org.javaswift.joss.client.factory.TempUrlHashPrefixSource;
 import org.javaswift.joss.model.Access;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.json.JSONTokener;
 
 /**
  * Implementation of a javaswift AccessProvider for AuthenticationMethod.EXTERNAL mode.
- * This is not used but retained in case someone wants to know how Swift Auth v1 works,
- * as a starting point to authenticate vs some API not supported by javaswift,
- * and/or needs to work around some sort of auth issue as it currently one does.
- * 
+ * Supports two authentication flows:
+ * <ul>
+ *   <li>{@link Mode#SWIFT_V1}: Swift Auth v1 (X-Auth-User / X-Auth-Key headers); storage URL
+ *       is taken from the X-Storage-Url response header</li>
+ *   <li>{@link Mode#KEYSTONE_APP_CREDENTIAL}: Keystone v3 application credential
+ *       (OS_APPLICATION_CREDENTIAL_ID / OS_APPLICATION_CREDENTIAL_SECRET); storage URL
+ *       is the public object-store endpoint from the token service catalog </li>
+ * </ul>
+ *
  * @author pdowler
  */
 public class AccessProviderImpl implements AuthenticationMethod.AccessProvider {
     private static final Logger log = Logger.getLogger(AccessProviderImpl.class);
 
+    private static final String JSON_CONTENT_TYPE = "application/json";
+    private static final String SUBJECT_TOKEN_HEADER = "X-Subject-Token";
+
+    private static final String APP_CREDENTIAL_METHOD = "application_credential";
+    private static final String TOKENS_PATH = "/auth/tokens";
+
+    public enum Mode {
+        SWIFT_V1,
+        KEYSTONE_APP_CREDENTIAL
+    }
+
+    private final Mode mode;
     private final URL authURL;
-    private final String user;
-    private final String  key;
-    
-    public AccessProviderImpl(URL authURL, String user, String key) { 
-        this.authURL = authURL;
+    private final String user; // swift v1: username
+    private final String key; // swift v1: key
+    private final String credID; // keystone: application credential id
+    private final String credSecret; // keystone: application credential secret
+    private final String authRequestBody; // keystone only, built once
+
+    private AccessProviderImpl(Mode mode, URL authURL, String user, String key, String credID, String credSecret) {
+        if (mode == null || authURL == null) {
+            throw new IllegalArgumentException("mode, authURL, user, and key are required");
+        }
+        this.mode = mode;
         this.user = user;
         this.key = key;
+        this.credID = credID;
+        this.credSecret = credSecret;
+
+        if (mode == Mode.KEYSTONE_APP_CREDENTIAL) {
+            if (credID == null || credSecret == null) {
+                throw new IllegalArgumentException("credID and credSecret are required for mode: " + mode);
+            }
+            this.authURL = toTokensURL(authURL.toExternalForm()); // fail fast on bad config
+            this.authRequestBody = buildAppCredentialRequest(this.credID, this.credSecret).toString();
+        } else {
+            if (user == null || key == null) {
+                throw new IllegalArgumentException("user and key are required for mode: " + mode);
+            }
+            this.authURL = authURL;
+            this.authRequestBody = null;
+        }
+    }
+
+    public static AccessProviderImpl swiftV1(URL authURL, String user, String key) {
+        return new AccessProviderImpl(Mode.SWIFT_V1, authURL, user, key, null, null);
+    }
+
+    public static AccessProviderImpl appCredential(URL authURL, String credID, String credSecret) {
+        return new AccessProviderImpl(Mode.KEYSTONE_APP_CREDENTIAL, authURL, null, null, credID, credSecret);
     }
 
     @Override
     public Access authenticate() {
-        log.debug("AccessProvider.authenticate - START");
+        log.debug("AccessProvider.authenticate mode=" + mode + " - START");
+        Access ret;
+        switch (mode) {
+            case SWIFT_V1:
+                ret = authenticateSwiftV1();
+                break;
+            case KEYSTONE_APP_CREDENTIAL:
+                ret = authenticateAppCredential();
+                break;
+            default:
+                throw new IllegalStateException("unsupported mode: " + mode);
+        }
+        log.debug("AccessProvider.authenticate mode=" + mode + " - DONE");
+        return ret;
+    }
+
+    public Access authenticateSwiftV1() {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         HttpGet login = new HttpGet(authURL, bos);
         login.setFollowRedirects(true);
@@ -117,19 +189,122 @@ public class AccessProviderImpl implements AuthenticationMethod.AccessProvider {
         log.debug("authToken: " + authToken);
         log.debug("body: " + bos.toString());
 
-        AccessWorkaroundHack ret = new AccessWorkaroundHack();
+        TokenAccess ret = new TokenAccess();
         ret.storageURL = storageURL.replace("http://", "https://").replace(":8080", "");
         ret.token = authToken;
-
-        log.debug("AccessProvider.authenticate - DONE");
         return ret;
     }
-    
-    private static class AccessWorkaroundHack implements Access {
+
+    private Access authenticateAppCredential() {
+        FileContent content = new FileContent(authRequestBody, JSON_CONTENT_TYPE, StandardCharsets.UTF_8);
+        HttpPost post = new HttpPost(authURL, content, true);
+
+        final String token;
+        final JSONObject tokenResponse;
+        try {
+            // throws NotAuthenticatedException (401), AccessControlException (403), etc.
+            post.prepare();
+            int code = post.getResponseCode();
+            if (code != 201) {
+                throw new IllegalStateException("keystone auth failed: HTTP " + code);
+            }
+            token = post.getResponseHeader(SUBJECT_TOKEN_HEADER);
+            if (token == null) {
+                throw new IllegalStateException("keystone auth: no X-Subject-Token header");
+            }
+            try (InputStream in = post.getInputStream()) {
+                if (in == null) {
+                    throw new IllegalStateException("keystone auth: no response body");
+                }
+                tokenResponse = new JSONObject(new JSONTokener(in)); // stream parse, no intermediate String
+            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("keystone auth interrupted", ex);
+        } catch (Exception ex) {
+            throw new IllegalStateException("keystone auth failed: " + ex.getMessage(), ex);
+        }
+
+        log.debug("keystone application credential auth OK");
+        TokenAccess ret = new TokenAccess();
+        ret.storageURL = extractObjectStorePublicUrl(tokenResponse);
+        ret.token = token;
+        return ret;
+    }
+
+    static URL toTokensURL(String authURL) {
+        String base = authURL.trim();
+        while (base.endsWith("/")) {
+            base = base.substring(0, base.length() - 1);
+        }
+        if (!base.endsWith("/v3")) {
+            base = base + "/v3";
+        }
+        try {
+            return URI.create(base + TOKENS_PATH).toURL();
+        } catch (IOException | IllegalArgumentException ex) {
+            throw new IllegalStateException("invalid auth URL: " + authURL, ex);
+        }
+    }
+
+    /**
+     * Build Keystone v3 application credential auth request:
+     * {"auth":{"identity":{"methods":["application_credential"],
+     * "application_credential":{"id":"...","secret":"..."}}}}
+     */
+    static JSONObject buildAppCredentialRequest(String credID, String credSecret) {
+        JSONObject appCred = new JSONObject()
+                .put("id", credID)
+                .put("secret", credSecret);
+
+        JSONObject identity = new JSONObject()
+                .put("methods", new JSONArray().put(APP_CREDENTIAL_METHOD))
+                .put(APP_CREDENTIAL_METHOD, appCred);
+        return new JSONObject()
+                .put("auth", new JSONObject().put("identity", identity));
+    }
+
+    private static String extractObjectStorePublicUrl(JSONObject tokenResponse) {
+        JSONObject tokenObj = tokenResponse.optJSONObject("token");
+        if (tokenObj == null) {
+            throw new IllegalStateException("Missing 'token' object in response");
+        }
+
+        JSONArray catalog = tokenObj.optJSONArray("catalog");
+        if (catalog == null) {
+            throw new IllegalStateException("Missing 'catalog' array in token response");
+        }
+
+        for (int i = 0; i < catalog.length(); i++) {
+            JSONObject service = catalog.optJSONObject(i);
+            if (service == null || !"object-store".equals(service.optString("type"))) {
+                continue;
+            }
+
+            JSONArray endpoints = service.optJSONArray("endpoints");
+            if (endpoints == null) {
+                continue;
+            }
+
+            for (int j = 0; j < endpoints.length(); j++) {
+                JSONObject endpoint = endpoints.optJSONObject(j);
+                if (endpoint != null && "public".equals(endpoint.optString("interface"))) {
+                    String url = endpoint.optString("url", "");
+                    if (!url.isBlank()) {
+                        return url;
+                    }
+                }
+            }
+        }
+
+        throw new IllegalStateException("No 'public' endpoint found for 'object-store'");
+    }
+
+    private static class TokenAccess implements Access {
 
         private String token;
         private String storageURL;
-        
+
         @Override
         public void setPreferredRegion(String string) {
             //ignore
@@ -159,6 +334,6 @@ public class AccessProviderImpl implements AuthenticationMethod.AccessProvider {
         public String getTempUrlPrefix(TempUrlHashPrefixSource tuhps) {
             return null;
         }
-        
+
     }
 }

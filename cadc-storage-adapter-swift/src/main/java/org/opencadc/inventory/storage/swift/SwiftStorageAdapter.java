@@ -149,7 +149,11 @@ public class SwiftStorageAdapter  implements StorageAdapter {
     static final String CONF_SBLEN = SwiftStorageAdapter.class.getName() + ".bucketLength";
     static final String CONF_BUCKET = SwiftStorageAdapter.class.getName() + ".bucketName";
     static final String CONF_ENABLE_MULTI = SwiftStorageAdapter.class.getName() + ".multiBucket";
-    
+    // optional: BASIC (default) | APP_CREDENTIAL
+    static final String CONF_AUTH_METHOD = SwiftStorageAdapter.class.getName() + ".authMethod";
+    static final String CONF_APP_CRED_ID = SwiftStorageAdapter.class.getName() + ".applicationCredentialID";
+    static final String CONF_APP_CRED_SECRET = SwiftStorageAdapter.class.getName() + ".applicationCredentialSecret";
+
     // dev only for testing put transactions
     static final String CONF_SEG_MIN_BYTES = SwiftStorageAdapter.class.getName() + ".segmentMinBytes";
 
@@ -171,7 +175,7 @@ public class SwiftStorageAdapter  implements StorageAdapter {
     private static final String DLO_ATTR = "org.opencadc.swift.dlo";
     private static final String DELETED_PRESERVED_ATTR = "org.opencadc.swift.deletedpreserved";
     private static final String CONTENT_LAST_MODIFIED_ATTR = "org.opencadc.swift.lastmodified";
-    
+
     // temporary object attributes
     private static final String TRANSACTION_ATTR = "org.opencadc.swift.txn";
     private static final String PT_MIN_ATTR = TRANSACTION_ATTR + ".minlen";
@@ -261,25 +265,47 @@ public class SwiftStorageAdapter  implements StorageAdapter {
             } else {
                 sb.append("OK");
             }
-            
+
             final String user = props.getFirstPropertyValue(CONF_USER);
-            sb.append("\n\t").append(CONF_USER).append(": ");
-            if (user == null) {
-                sb.append("MISSING");
-                ok = false;
-            } else {
-                sb.append("OK");
-            }
-            
             final String key = props.getFirstPropertyValue(CONF_KEY);
-            sb.append("\n\t").append(CONF_KEY).append(": ");
-            if (bn == null) {
-                sb.append("MISSING");
-                ok = false;
-            } else {
-                sb.append("OK");
+            final String credID = props.getFirstPropertyValue(CONF_APP_CRED_ID);
+            final String credSecret = props.getFirstPropertyValue(CONF_APP_CRED_SECRET);
+            final String authMethod = props.getFirstPropertyValue(CONF_AUTH_METHOD);
+            final boolean appCred = authMethod != null && "APP_CREDENTIAL".equalsIgnoreCase(authMethod.trim());
+            if (!appCred) { // Basic swift v1
+                sb.append("\n\t").append(CONF_USER).append(": ");
+                if (user == null) {
+                    sb.append("MISSING");
+                    ok = false;
+                } else {
+                    sb.append("OK");
+                }
+
+                sb.append("\n\t").append(CONF_KEY).append(": ");
+                if (key == null) {
+                    sb.append("MISSING");
+                    ok = false;
+                } else {
+                    sb.append("OK");
+                }
+            } else { // keystone app cred
+                sb.append("\n\t").append(CONF_APP_CRED_ID).append(": ");
+                if (credID == null) {
+                    sb.append("MISSING");
+                    ok = false;
+                } else {
+                    sb.append("OK");
+                }
+
+                sb.append("\n\t").append(CONF_APP_CRED_SECRET).append(": ");
+                if (credSecret == null) {
+                    sb.append("MISSING");
+                    ok = false;
+                } else {
+                    sb.append("OK");
+                }
             }
-            
+
             final String smb = props.getFirstPropertyValue(CONF_SEG_MIN_BYTES);
             
             if (smb != null) {
@@ -319,12 +345,17 @@ public class SwiftStorageAdapter  implements StorageAdapter {
                 this.storageBucket = txnBucket + "-content";
             }
             log.debug("txnBucket: " + txnBucket + " storageBucket: " + storageBucket);
-            
-            ac.setAuthenticationMethod(AuthenticationMethod.BASIC);
-            ac.setUsername(user);
-            ac.setPassword(key);
+
+            if (appCred) {
+                ac.setAuthenticationMethod(AuthenticationMethod.EXTERNAL);
+                ac.setAccessProvider(AccessProviderImpl.appCredential(URI.create(suri.trim()).toURL(), credID, credSecret));
+            } else {
+                ac.setAuthenticationMethod(AuthenticationMethod.BASIC);
+                ac.setUsername(user);
+                ac.setPassword(key);
+            }
             ac.setAuthUrl(suri);
-            
+
         } catch (InvalidConfigException ex) {
             throw ex;
         } catch (Exception ex) {
